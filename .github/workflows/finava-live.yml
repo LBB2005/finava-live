@@ -1,0 +1,144 @@
+name: finava-live
+
+# 11:00 UTC = 06:00 ET in summer, 07:00 ET in winter. Both leave runway before
+# the 09:30 open, which matters because GitHub's scheduled workflows are
+# routinely delayed 10-30 minutes under load. The run NEVER infers the trading
+# day from this schedule — session/open asks the exchange calendar, so a DST
+# shift or a delayed trigger cannot file a run under the wrong day.
+on:
+  schedule:
+    - cron: "0 11 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Shadow only — record decisions, place no orders"
+        type: boolean
+        default: true
+
+# Never cancel a run in flight. A half-executed book is worse than a late one,
+# and cancel-in-progress could kill a run between the commit and the fills.
+concurrency:
+  group: finava-live
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  APP: ${{ vars.FINAVA_APP_URL }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Open session
+        id: open
+        run: |
+          RESP=$(scripts/call.sh POST /api/live/session/open '{}')
+          echo "$RESP" | jq .
+          echo "run_id=$(echo "$RESP" | jq -r .runId)"   >> "$GITHUB_OUTPUT"
+          echo "skip=$(echo "$RESP"   | jq -r .skip)"    >> "$GITHUB_OUTPUT"
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      - name: Reconcile book
+        if: steps.open.outputs.skip == 'false'
+        run: scripts/call.sh POST /api/live/reconcile '{"runId":"${{ steps.open.outputs.run_id }}"}' | jq .
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      - name: Scout
+        id: scout
+        if: steps.open.outputs.skip == 'false'
+        run: |
+          RESP=$(scripts/call.sh POST /api/live/discover/scout '{"runId":"${{ steps.open.outputs.run_id }}"}')
+          echo "total_waves=$(echo "$RESP" | jq -r .totalWaves)" >> "$GITHUB_OUTPUT"
+          echo "$RESP" | jq '{picks: (.picks | length), totalWaves}'
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      # One wave per invocation — a wave is the largest unit that reliably fits
+      # inside the app's 300s function limit, so the loop lives here rather than
+      # in the route.
+      - name: Crew waves
+        if: steps.open.outputs.skip == 'false'
+        run: |
+          for i in $(seq 0 $(( ${{ steps.scout.outputs.total_waves }} - 1 ))); do
+            echo "── wave $i"
+            scripts/call.sh POST /api/live/discover/wave \
+              "{\"runId\":\"${{ steps.open.outputs.run_id }}\",\"waveIndex\":$i}" | jq -c '{waveIndex}'
+          done
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      - name: Synthesize
+        if: steps.open.outputs.skip == 'false'
+        run: scripts/call.sh POST /api/live/discover/synthesize '{"runId":"${{ steps.open.outputs.run_id }}"}' | jq -c '{events}'
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      # Placeholder until the debate subject list is wired from the synthesis
+      # ranking + the invalidation evaluator (phase 2). Until then a shadow run
+      # exercises the loop without debating.
+      - name: Debates
+        if: steps.open.outputs.skip == 'false'
+        run: echo "debate subjects not yet wired — shadow week exercises the loop only"
+
+      - name: Decide
+        if: steps.open.outputs.skip == 'false'
+        run: scripts/call.sh POST /api/live/decide '{"runId":"${{ steps.open.outputs.run_id }}"}' | jq -c '{entries,rejects}'
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      # THE PUBLICATION GATE. Everything above is recorded; nothing is tradeable
+      # until it is committed here, and /api/live/execute refuses any decision
+      # whose committed content hash it cannot resolve.
+      - name: Export and commit
+        id: publish
+        if: steps.open.outputs.skip == 'false'
+        run: |
+          RUN_ID="${{ steps.open.outputs.run_id }}"
+          RESP=$(scripts/call.sh GET "/api/live/run/$RUN_ID/export")
+          mkdir -p "days/$RUN_ID"
+          echo "$RESP" | jq '.files["days/'"$RUN_ID"'/day.json"]'         > "days/$RUN_ID/day.json"
+          echo "$RESP" | jq '.files["days/'"$RUN_ID"'/transcripts.json"]' > "days/$RUN_ID/transcripts.json"
+          echo "$RESP" | jq -r .contentHash > "days/$RUN_ID/content.sha256"
+
+          node scripts/verify-chain.mjs days/
+
+          git config user.name  "finava-live"
+          git config user.email "finava-live@users.noreply.github.com"
+          git add days/
+          git commit -m "$RUN_ID: pre-open decisions" || echo "nothing to commit"
+          git push
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      # Refuses unless the commit resolves AND its content hash matches the
+      # ledger, and hard-refuses after 09:25 ET. A delayed run must fail closed
+      # rather than trade late.
+      - name: Execute
+        if: steps.open.outputs.skip == 'false' && inputs.dry_run != true
+        run: |
+          scripts/call.sh POST /api/live/execute \
+            "{\"runId\":\"${{ steps.open.outputs.run_id }}\",\"commitSha\":\"${{ steps.publish.outputs.sha }}\"}" | jq .
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
+
+      # A cron that silently dies for a week puts a hole in the record that makes
+      # the whole artifact worth much less, so failure is loud by construction.
+      - name: Notify on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `finava-live run failed: ${new Date().toISOString().slice(0,10)}`,
+              body: `Run failed. Logs: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              labels: ['run-failure'],
+            })
