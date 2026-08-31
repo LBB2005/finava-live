@@ -108,6 +108,20 @@ published in every day's file and never edited mid-run.
 **Fully autonomous. No human veto.** The rails above are mechanical and were
 declared in advance; nobody overrides a decision because they disagree with it.
 
+**There is deliberately no sector concentration cap.** With 8-15 names at up to
+12% each, the book can legally end up with a third of its capital in one sector,
+and on the first shortlist it produced three materials names in the top eight. We
+are not adding a cap, and it is worth being explicit about why rather than
+leaving a reader to assume nobody thought about it: a sector limit would be a
+human prior imposed on top of the crew's reasoning, and the thing being measured
+here is the crew's reasoning. If concentration turns out to be how this book
+loses money, that is a finding — and a more useful one than a rail that quietly
+prevented it from ever being observed.
+
+The consequence is that drawdowns may be larger and lumpier than a
+sector-constrained book's, and any comparison to a diversified benchmark should
+be read with that in mind.
+
 ---
 
 ## Two things that are easy to get wrong, and how they are handled
