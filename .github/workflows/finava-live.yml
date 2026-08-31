@@ -74,17 +74,32 @@ jobs:
           LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
 
       - name: Synthesize
+        id: synth
         if: steps.open.outputs.skip == 'false'
-        run: scripts/call.sh POST /api/live/discover/synthesize '{"runId":"${{ steps.open.outputs.run_id }}"}' | jq -c '{events}'
+        run: |
+          RESP=$(scripts/call.sh POST /api/live/discover/synthesize '{"runId":"${{ steps.open.outputs.run_id }}"}')
+          echo "$RESP" | jq -c '{events, subjects}'
+          echo "subjects=$(echo "$RESP" | jq -c '.subjects')" >> "$GITHUB_OUTPUT"
         env:
           LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
 
-      # Placeholder until the debate subject list is wired from the synthesis
-      # ranking + the invalidation evaluator (phase 2). Until then a shadow run
-      # exercises the loop without debating.
+      # One full crew debate per invocation — a debate is the largest indivisible
+      # unit of work here (the CEO plus its sub-agents, 3-8 minutes), and
+      # splitting one across invocations would mean serialising mid-crew state.
+      #
+      # Exits are debated too, and phase 2 adds blind re-underwrites to this loop.
       - name: Debates
         if: steps.open.outputs.skip == 'false'
-        run: echo "debate subjects not yet wired — shadow week exercises the loop only"
+        run: |
+          echo '${{ steps.synth.outputs.subjects }}' | jq -r '.[]' | while read -r TICKER; do
+            [ -z "$TICKER" ] && continue
+            echo "── debating $TICKER"
+            scripts/call.sh POST /api/live/debate \
+              "{\"runId\":\"${{ steps.open.outputs.run_id }}\",\"ticker\":\"$TICKER\",\"mode\":\"entry\"}" \
+              | jq -c '{ticker, decision: (.decision != null), extractionIssues}'
+          done
+        env:
+          LIVE_HARNESS_SECRET: ${{ secrets.LIVE_HARNESS_SECRET }}
 
       - name: Decide
         if: steps.open.outputs.skip == 'false'
